@@ -7,7 +7,7 @@
 //! This is so we can keep [`super`] distraction-free as the definitions of data
 //! structures and the entry point for contract handling.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
 use quote::quote;
@@ -141,7 +141,9 @@ pub fn try_as_result_assign(stmt: &syn::Stmt) -> Option<&syn::LocalInit> {
 /// where x is a unique hash. This is returned as the first return parameter. The second
 /// return parameter is the expression formed by passing in the result variable into the input closure.
 pub fn build_ensures(data: &ExprClosure) -> (TokenStream2, Expr) {
-    let mut remembers_exprs = HashMap::new();
+    // Ordered by the generated name, so the `let` statements come out in the same order in every
+    // build (a `HashMap` iterates in a different order each time the macro runs).
+    let mut remembers_exprs = BTreeMap::new();
     let mut vis = OldVisitor { t: OldLifter::new(), remembers_exprs: &mut remembers_exprs };
     let expr = &mut data.clone();
     vis.visit_expr_closure_mut(expr);
@@ -167,7 +169,7 @@ trait OldTrigger {
     ///
     /// The third argument is a collection of all the expressions that need to be lifted
     /// into the past environment as new remember variables.
-    fn trigger(&mut self, e: &mut Expr, s: Span, output: &mut HashMap<Ident, Expr>) -> bool;
+    fn trigger(&mut self, e: &mut Expr, s: Span, output: &mut BTreeMap<Ident, Expr>) -> bool;
 }
 
 struct OldLifter;
@@ -181,7 +183,7 @@ impl OldLifter {
 struct OldDenier;
 
 impl OldTrigger for OldDenier {
-    fn trigger(&mut self, _: &mut Expr, s: Span, _: &mut HashMap<Ident, Expr>) -> bool {
+    fn trigger(&mut self, _: &mut Expr, s: Span, _: &mut BTreeMap<Ident, Expr>) -> bool {
         s.unwrap().error("Nested calls to `old` are prohibited").emit();
         false
     }
@@ -189,7 +191,7 @@ impl OldTrigger for OldDenier {
 
 struct OldVisitor<'a, T> {
     t: T,
-    remembers_exprs: &'a mut HashMap<Ident, Expr>,
+    remembers_exprs: &'a mut BTreeMap<Ident, Expr>,
 }
 
 impl<T: OldTrigger> syn::visit_mut::VisitMut for OldVisitor<'_, T> {
@@ -237,7 +239,7 @@ impl OldTrigger for OldLifter {
         &mut self,
         e: &mut Expr,
         _: Span,
-        remembers_exprs: &mut HashMap<Ident, Expr>,
+        remembers_exprs: &mut BTreeMap<Ident, Expr>,
     ) -> bool {
         let mut denier = OldVisitor { t: OldDenier, remembers_exprs };
         // This ensures there are no nested calls to `old`
