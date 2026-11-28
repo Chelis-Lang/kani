@@ -1,0 +1,82 @@
+# Builds Sail's fork bundle for Linux x86-64 the way upstream's release.yml
+# builds it (setup action dependencies, then `cargo bundle -- <version>` on
+# ubuntu-22.04), and publishes it with a SHA256 file as a prerelease.
+# Upstream's workflows are disabled in this repository.
+name: sail-bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create, such as sail-kani-0.68.0-1 (empty: build only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: 1
+  KANI_VERSION: "0.68.0"
+  PLATFORM: x86_64-unknown-linux-gnu
+
+jobs:
+  bundle:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup
+
+      - name: install the pinned Rust toolchain
+        run: |
+          ./scripts/setup/install_rustup.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: install dependencies (CBMC, Kissat, cvc5)
+        run: ./scripts/setup/ubuntu-22.04/install_deps.sh
+
+      # Only charon is needed to build; the other submodules are test inputs.
+      - name: charon submodule
+        run: git submodule update --init --depth 1 charon
+
+      - name: check the crate version
+        run: test "$(cargo pkgid | cut -d@ -f2)" = "$KANI_VERSION"
+
+      - name: build bundle
+        run: |
+          cargo bundle -- "$KANI_VERSION"
+          bundle="kani-$KANI_VERSION-$PLATFORM.tar.gz"
+          sha256sum "$bundle" > "$bundle.sha256"
+          cat "$bundle.sha256"
+          ls -l "$bundle"
+          echo "BUNDLE=$bundle" >> "$GITHUB_ENV"
+
+      - name: upload workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sail-kani-bundle
+          path: |
+            ${{ env.BUNDLE }}
+            ${{ env.BUNDLE }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: publish release
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          case "$TAG" in sail-kani-"$KANI_VERSION"-*) ;; *) echo "bad tag $TAG"; exit 1;; esac
+          gh release create "$TAG" "$BUNDLE" "$BUNDLE.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Sail Kani $KANI_VERSION fork bundle ($TAG, Linux x86-64)" \
+            --notes "Kani $KANI_VERSION with Sail's deterministic-GOTO commit, built from $GITHUB_SHA by sail-bundle.yml. Stock Kani $KANI_VERSION is the conformance oracle. See Chelis-Lang/sail."
