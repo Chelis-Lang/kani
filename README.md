@@ -1,14 +1,18 @@
 > **Sail's deterministic-output fork of Kani.** Branch `sail/0.68.0` is Kani
-> 0.68.0 (tag `kani-0.68.0`) plus one commit that makes the GOTO and CBMC input
+> 0.68.0 (tag `kani-0.68.0`) plus commits that make the GOTO and CBMC input
 > bytes identical across rebuilds of the same project, so a cache keyed by
-> those bytes hits. Verdicts and per-check results are unchanged; the
-> "Correct CBMC vtable size" sanity-check description prints the type with
-> `Display` instead of `Debug` of its kind. Stock Kani 0.68.0 stays the
-> conformance oracle. The Linux x86-64 release bundle is built by
-> `.github/workflows/sail-bundle.yml` and published on this repository's
-> `sail-kani-*` releases. Upstream workflows are disabled here. Report
-> problems at [Chelis-Lang/sail](https://github.com/Chelis-Lang/sail), not to
-> upstream Kani.
+> those bytes hits: the determinism patch, and an ordered collection of
+> `old()` snapshots in the contract macros. Verdicts and per-check results are
+> unchanged; the "Correct CBMC vtable size" sanity-check description prints
+> the type with `Display` instead of `Debug` of its kind. One hidden driver
+> option is added: `-Z unstable-options --harness-order FILE` starts harnesses
+> in the order the file lists them (one fully qualified name per line) and
+> changes nothing else. Stock Kani 0.68.0 stays the conformance oracle. The
+> Linux x86-64 release bundle is built by `.github/workflows/sail-bundle.yml`
+> and published on this repository's `sail-kani-*` releases. Upstream
+> workflows are disabled here. Report problems at
+> [Chelis-Lang/sail](https://github.com/Chelis-Lang/sail), not to upstream
+> Kani.
 
 ![](./kani-logo.png)
 [![Kani regression](https://github.com/model-checking/kani/actions/workflows/kani.yml/badge.svg)](https://github.com/model-checking/kani/actions/workflows/kani.yml)
