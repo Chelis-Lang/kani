@@ -5,6 +5,8 @@ use crate::codegen_cprover_gotoc::utils::slice_fat_ptr;
 use crate::kani_middle::is_anon_static;
 use crate::unwrap_or_return_codegen_unimplemented;
 use cbmc::goto_program::{DatatypeComponent, Expr, ExprValue, Location, Symbol, Type};
+use rustc_data_structures::fingerprint::Fingerprint;
+use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_middle::ty::Const as ConstInternal;
 use rustc_public::CrateDefType;
 use rustc_public::mir::alloc::{AllocId, GlobalAlloc};
@@ -388,6 +390,22 @@ impl<'tcx, 'r> GotocCtx<'tcx, 'r> {
         }
     }
 
+    /// A name for the allocation behind `alloc_id` that does not depend on the order in which
+    /// rustc created allocations in this compilation: the crate name plus rustc's stable hash of
+    /// the global allocation. That hash covers the bytes, init mask, provenance (recursively, by
+    /// content), alignment and mutability of a memory allocation, the type and trait of a vtable,
+    /// and the definition path of a static. Distinct allocations stay distinct because
+    /// `codegen_const_allocation` never reuses a name for a different `Allocation`.
+    fn stable_alloc_name(&self, alloc_id: AllocId) -> String {
+        let internal = rustc_internal::internal(self.tcx, alloc_id);
+        let hash: Fingerprint = self.tcx.with_stable_hashing_context(|mut hcx| {
+            let mut hasher = StableHasher::new();
+            internal.stable_hash(&mut hcx, &mut hasher);
+            hasher.finish()
+        });
+        format!("{}::alloc_{}", self.full_crate_name(), hash.to_hex())
+    }
+
     /// A private helper function that ensures `alloc_id` is "allocated" (exists in the global symbol table and is
     /// initialized), and just returns a pointer to somewhere (using `offset`) inside it.
     fn codegen_alloc_pointer(
@@ -406,7 +424,7 @@ impl<'tcx, 'r> GotocCtx<'tcx, 'r> {
             GlobalAlloc::Static(def) => {
                 if is_anon_static(self.tcx, def.def_id()) {
                     let alloc = def.eval_initializer().unwrap();
-                    let name = format!("{}::{alloc_id:?}", self.full_crate_name());
+                    let name = self.stable_alloc_name(alloc_id);
                     self.codegen_nested_static_allocation(&alloc, Some(name), loc)
                 } else {
                     self.codegen_static_pointer(def)
@@ -416,7 +434,7 @@ impl<'tcx, 'r> GotocCtx<'tcx, 'r> {
                 // Full (mangled) crate name added so that allocations from different
                 // crates do not conflict. The name alone is insufficient because Rust
                 // allows different versions of the same crate to be used.
-                let name = format!("{}::{alloc_id:?}", self.full_crate_name());
+                let name = self.stable_alloc_name(alloc_id);
                 self.codegen_const_allocation(&alloc, Some(name), loc, false)
             }
             alloc @ GlobalAlloc::VTable(..) => {
@@ -426,7 +444,7 @@ impl<'tcx, 'r> GotocCtx<'tcx, 'r> {
                 let GlobalAlloc::Memory(alloc) = GlobalAlloc::from(vtable_alloc_id) else {
                     unreachable!()
                 };
-                let name = format!("{}::{alloc_id:?}", self.full_crate_name());
+                let name = self.stable_alloc_name(alloc_id);
                 self.codegen_const_allocation(&alloc, Some(name), loc, false)
             }
             GlobalAlloc::TypeId { ty: _ } => todo!(),
@@ -514,7 +532,14 @@ impl<'tcx, 'r> GotocCtx<'tcx, 'r> {
         debug!(?name, ?alloc, "codegen_const_allocation");
         let alloc_name = match self.alloc_map.get(alloc) {
             None => {
-                let alloc_name = if let Some(name) = name { name } else { self.next_global_name() };
+                let mut alloc_name =
+                    if let Some(name) = name { name } else { self.next_global_name() };
+                // Two allocations that are not equal can carry the same content hash (their
+                // pointers refer to different allocation ids with equal content, or the hash
+                // collides). Each still gets a symbol of its own.
+                while self.symbol_table.contains(alloc_name.as_str().into()) {
+                    alloc_name.push_str("::dup");
+                }
                 let has_interior_mutabity = false; // Constants cannot be mutated.
                 self.codegen_alloc_in_memory(
                     alloc.clone(),

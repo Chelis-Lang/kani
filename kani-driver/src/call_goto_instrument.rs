@@ -248,6 +248,11 @@ impl KaniSession {
         // TODO get goto-instrument path from self
         let mut cmd = Command::new("goto-instrument");
         cmd.args(args);
+        // `--add-library` records the working directory in the library functions it adds.
+        // Every path passed here is derived from the absolute path of the goto binary.
+        if let Some(dir) = self.kani_lib_c.parent() {
+            cmd.current_dir(dir);
+        }
 
         self.run_suppress(cmd)
     }

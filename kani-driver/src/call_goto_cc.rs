@@ -26,6 +26,15 @@ impl KaniSession {
         // TODO get goto-cc path from self
         let mut cmd = Command::new("goto-cc");
         cmd.args(args);
+        // goto-cc records its working directory in the source locations of kani_lib.c. Use a
+        // fixed one, so the linked binary does not depend on where the project is checked out.
+        if self.args.c_lib.is_empty()
+            && output.is_absolute()
+            && inputs.iter().all(|input| input.is_absolute())
+            && let Some(dir) = self.kani_lib_c.parent()
+        {
+            cmd.current_dir(dir);
+        }
 
         self.run_suppress(cmd)?;
 

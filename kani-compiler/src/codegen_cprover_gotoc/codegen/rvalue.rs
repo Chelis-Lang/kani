@@ -1608,7 +1608,7 @@ impl GotocCtx<'_, '_> {
         };
         let check = Expr::eq(cbmc_size, vt_size);
         let assert_msg =
-            format!("Correct CBMC vtable size for {ty:?} (MIR type {:?})", operand_type.kind());
+            format!("Correct CBMC vtable size for {ty:?} (MIR type {operand_type})");
         let size_assert = self.codegen_sanity(check, &assert_msg, loc);
         Stmt::block(vec![decl, size_assert], loc)
     }

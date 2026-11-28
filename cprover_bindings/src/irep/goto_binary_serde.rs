@@ -557,8 +557,11 @@ where
         // Write symbol table size
         self.write_usize_varenc(symbol_table.symbol_table.len());
 
-        // Write symbols
-        for symbol in symbol_table.symbol_table.values() {
+        // Write symbols ordered by name. The table is keyed by interned string, whose order is
+        // the order in which names were first interned in this compiler process.
+        let mut symbols: Vec<_> = symbol_table.symbol_table.values().collect();
+        symbols.sort_by_cached_key(|symbol| symbol.name.to_string());
+        for symbol in symbols {
             self.write_symbol(symbol);
         }
     }
