@@ -92,6 +92,68 @@ fn run_until_abort<I: Sync, T: Send>(
     Ok((payloads, aborted.load(Ordering::Relaxed)))
 }
 
+/// Like [`run_until_abort`], but units start in `schedule` order: each idle worker takes the next
+/// index in `schedule`, so with `N` threads the first `N` listed units start first. Payloads are
+/// still returned in `items` order. `schedule` must be a permutation of `0..items.len()`.
+fn run_in_schedule_until_abort<I: Sync, T: Send>(
+    items: &[I],
+    schedule: &[usize],
+    run_one: impl Fn(&I) -> Result<Completed<T>> + Sync,
+) -> Result<(Vec<T>, bool)> {
+    let completed: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::new());
+    let aborted = AtomicBool::new(false);
+
+    // `par_bridge` hands out items one at a time in iterator order as workers ask for them,
+    // whereas an indexed parallel iterator splits the range between workers up front.
+    schedule.iter().copied().par_bridge().try_for_each(|idx| -> Result<()> {
+        if aborted.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        let Completed { payload, aborts } = run_one(&items[idx])?;
+        completed.lock().unwrap().push((idx, payload));
+
+        if aborts {
+            aborted.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    })?;
+
+    let payloads = in_input_order(completed.into_inner().unwrap());
+    Ok((payloads, aborted.load(Ordering::Relaxed)))
+}
+
+/// Read a `--harness-order` file: one fully qualified harness name per line. Blank lines are
+/// ignored.
+fn read_harness_order(path: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        anyhow::anyhow!("Failed to read the harness order file `{}`: {e}", path.display())
+    })?;
+    Ok(text.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect())
+}
+
+/// The start order for `harnesses` (indices into it): harnesses named in `order` first, in that
+/// order, each once; then every other harness in its existing order. Names that match no harness
+/// are ignored, so the order never changes which harnesses run.
+fn harness_schedule(harnesses: &[&HarnessMetadata], order: &[String]) -> Vec<usize> {
+    let mut position: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (idx, harness) in harnesses.iter().enumerate() {
+        position.entry(harness.pretty_name.as_str()).or_insert(idx);
+    }
+    let mut scheduled = vec![false; harnesses.len()];
+    let mut schedule = Vec::with_capacity(harnesses.len());
+    for name in order {
+        if let Some(&idx) = position.get(name.as_str())
+            && !scheduled[idx]
+        {
+            scheduled[idx] = true;
+            schedule.push(idx);
+        }
+    }
+    schedule.extend((0..harnesses.len()).filter(|idx| !scheduled[*idx]));
+    schedule
+}
+
 impl<'pr> HarnessRunner<'_, 'pr> {
     /// Given a [`HarnessRunner`] (to abstract over how these harnesses were generated), this runs
     /// the proof-checking process for each harness in `harnesses`.
@@ -119,32 +181,38 @@ impl<'pr> HarnessRunner<'_, 'pr> {
 
         let pool = self.sess.args.jobs().build_thread_pool()?;
 
-        let run_result = pool.install(|| {
-            run_until_abort(&sorted_harnesses, |harness| {
-                let goto_file =
-                    self.project.get_harness_artifact(harness, ArtifactType::Goto).unwrap();
+        let schedule = match &self.sess.args.harness_order {
+            Some(path) => Some(harness_schedule(&sorted_harnesses, &read_harness_order(path)?)),
+            None => None,
+        };
 
-                self.sess.instrument_model(goto_file, goto_file, self.project, harness)?;
+        let run_one = |harness: &&'pr HarnessMetadata| -> Result<Completed<HarnessResult<'pr>>> {
+            let goto_file = self.project.get_harness_artifact(harness, ArtifactType::Goto).unwrap();
 
-                if self.sess.args.synthesize_loop_contracts {
-                    self.sess.synthesize_loop_contracts(goto_file, goto_file, harness)?;
-                }
+            self.sess.instrument_model(goto_file, goto_file, self.project, harness)?;
 
-                let result = self.sess.check_harness(goto_file, harness)?;
+            if self.sess.args.synthesize_loop_contracts {
+                self.sess.synthesize_loop_contracts(goto_file, goto_file, harness)?;
+            }
 
-                // Update progress indicator if active
-                if progress_indicator.is_active() {
-                    let succeeded = result.status == VerificationStatus::Success;
-                    let timed_out =
-                        matches!(&result.results, Err(crate::call_cbmc::ExitStatus::Timeout));
-                    progress_indicator.update_with_result(succeeded, timed_out);
-                }
+            let result = self.sess.check_harness(goto_file, harness)?;
 
-                let aborts =
-                    self.sess.args.fail_fast && result.status == VerificationStatus::Failure;
+            // Update progress indicator if active
+            if progress_indicator.is_active() {
+                let succeeded = result.status == VerificationStatus::Success;
+                let timed_out =
+                    matches!(&result.results, Err(crate::call_cbmc::ExitStatus::Timeout));
+                progress_indicator.update_with_result(succeeded, timed_out);
+            }
 
-                Ok(Completed { payload: HarnessResult { harness, result }, aborts })
-            })
+            let aborts = self.sess.args.fail_fast && result.status == VerificationStatus::Failure;
+
+            Ok(Completed { payload: HarnessResult { harness, result }, aborts })
+        };
+
+        let run_result = pool.install(|| match &schedule {
+            None => run_until_abort(&sorted_harnesses, run_one),
+            Some(schedule) => run_in_schedule_until_abort(&sorted_harnesses, schedule, run_one),
         });
 
         // Finish progress indicator
@@ -387,7 +455,10 @@ impl KaniSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{Completed, in_input_order, run_until_abort};
+    use super::{
+        Completed, harness_schedule, in_input_order, run_in_schedule_until_abort, run_until_abort,
+    };
+    use crate::metadata::tests::mock_proof_harness;
     use anyhow::{Result, anyhow};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -538,5 +609,55 @@ mod tests {
         let (payloads, aborted) = outcome.expect("a clean run must succeed");
         assert!(!aborted);
         assert_eq!(payloads, vec![0, 1, 2]);
+    }
+
+    /// Listed harnesses come first in the listed order; unknown and repeated names are ignored
+    /// and unlisted harnesses follow in their existing order, so every harness is scheduled once.
+    #[test]
+    fn harness_schedule_follows_the_order_file() {
+        let names = ["m::a", "m::b", "m::c", "m::d"];
+        let metadata: Vec<_> =
+            names.iter().map(|n| mock_proof_harness(n, None, None, None)).collect();
+        let harnesses: Vec<_> = metadata.iter().collect();
+        let order: Vec<String> =
+            ["m::c", "m::x", "m::a", "m::c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(harness_schedule(&harnesses, &order), vec![2, 0, 1, 3]);
+        assert_eq!(harness_schedule(&harnesses, &[]), vec![0, 1, 2, 3]);
+    }
+
+    /// On one thread, units start exactly in schedule order, and payloads still come back in
+    /// input order.
+    #[test]
+    fn scheduled_units_start_in_schedule_order_and_report_in_input_order() {
+        let started = Mutex::new(Vec::new());
+        let items = [0usize, 1, 2, 3];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (payloads, aborted) = pool
+            .install(|| {
+                run_in_schedule_until_abort(&items, &[3, 1, 0, 2], |idx| {
+                    started.lock().unwrap().push(*idx);
+                    Ok(Completed { payload: *idx, aborts: false })
+                })
+            })
+            .unwrap();
+        assert!(!aborted);
+        assert_eq!(*started.lock().unwrap(), vec![3, 1, 0, 2]);
+        assert_eq!(payloads, vec![0, 1, 2, 3]);
+    }
+
+    /// An abort in a scheduled run stops units that have not started yet.
+    #[test]
+    fn a_scheduled_abort_stops_later_units() {
+        let items = [0usize, 1, 2];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (payloads, aborted) = pool
+            .install(|| {
+                run_in_schedule_until_abort(&items, &[2, 0, 1], |idx| {
+                    Ok(Completed { payload: *idx, aborts: *idx == 2 })
+                })
+            })
+            .unwrap();
+        assert!(aborted);
+        assert_eq!(payloads, vec![2]);
     }
 }

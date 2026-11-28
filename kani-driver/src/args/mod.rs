@@ -291,6 +291,15 @@ pub struct VerificationArgs {
     #[arg(long)]
     pub harness_timeout: Option<Timeout>,
 
+    /// Start harnesses in the order this file lists them, one fully qualified harness name per
+    /// line, instead of Kani's source-location order. Names that match no selected harness are
+    /// ignored, and selected harnesses the file does not list start last, in Kani's order. It
+    /// changes only when each harness starts: which harnesses run and the order results are
+    /// reported in are unchanged. Hidden; added by Sail's fork, and requires
+    /// `-Z unstable-options`.
+    #[arg(long, hide = true, value_name = "FILE")]
+    pub harness_order: Option<PathBuf>,
+
     /// Do not error out for crates containing `global_asm!`.
     /// This option may impact the soundness of the analysis and may cause false proofs and/or counterexamples
     #[arg(long, hide_short_help = true)]
@@ -814,6 +823,12 @@ impl ValidateArgs for VerificationArgs {
                 UnstableFeature::UnstableOptions,
             )?;
 
+            self.common_args.check_unstable(
+                self.harness_order.is_some(),
+                "harness-order",
+                UnstableFeature::UnstableOptions,
+            )?;
+
             Ok(())
         };
 
@@ -871,6 +886,13 @@ impl ValidateArgs for VerificationArgs {
                 return Err(Error::raw(
                     ErrorKind::ArgumentConflict,
                     "Conflicting options: --concrete-playback isn't compatible with --jobs specifying multiple threads.",
+                ));
+            }
+            if self.concrete_playback.is_some() && self.harness_order.is_some() {
+                // In-place playback relies on harnesses in one file running from the bottom up.
+                return Err(Error::raw(
+                    ErrorKind::ArgumentConflict,
+                    "Conflicting options: --concrete-playback isn't compatible with --harness-order.",
                 ));
             }
             if self.sarif.is_some() && self.only_codegen {
@@ -1306,6 +1328,16 @@ mod tests {
             Some(UnstableFeature::UnstableOptions),
             export_json,
             Some(PathBuf::from("results.json"))
+        );
+    }
+
+    #[test]
+    fn check_harness_order_unstable() {
+        check_opt!(
+            "--harness-order order.txt",
+            Some(UnstableFeature::UnstableOptions),
+            harness_order,
+            Some(PathBuf::from("order.txt"))
         );
     }
 
